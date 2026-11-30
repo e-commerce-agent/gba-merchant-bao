@@ -31,6 +31,8 @@ spring:
       host: ${merchant.redis.host}
       port: ${merchant.redis.port}
       database: ${merchant.redis.database}
+    mongodb:
+      uri: ${merchant.product.catalog.mongodb.uri}
 
 springdoc:
   api-docs:
@@ -78,6 +80,18 @@ merchant:
   product:
     # High-concurrency landing point: public catalog is cached in Redis; set false to bypass.
     cache-enabled: ${MERCHANT_PRODUCT_CACHE_ENABLED:true}
+    catalog:
+      # 公开商品/SKU 详情读取来源：MYSQL 保持现状，MONGODB 走文档副本（同步未完成或 MongoDB 不可用时返回 503）。
+      mode: ${MERCHANT_PRODUCT_CATALOG_MODE:MYSQL}
+      # 商品变更后是否执行文档同步；与读取模式独立，MYSQL 模式下也照常记录并处理同步任务。
+      sync-enabled: ${MERCHANT_PRODUCT_SYNC_ENABLED:true}
+      mongodb:
+        # 三节点副本集，成员名与端口须与 docker-compose.mongodb.yml 一致。
+        uri: "${MERCHANT_PRODUCT_MONGODB_URI:mongodb://mongo1:27017,mongo2:27018,mongo3:27019/?replicaSet=rs0&readPreference=primary&w=majority}"
+        database: ${MERCHANT_PRODUCT_MONGODB_DATABASE:gba_dev}
+        collection: ${MERCHANT_PRODUCT_MONGODB_COLLECTION:product_documents}
+        server-selection-timeout: ${MERCHANT_PRODUCT_MONGODB_SERVER_SELECTION_TIMEOUT:2s}
+        connect-timeout: ${MERCHANT_PRODUCT_MONGODB_CONNECT_TIMEOUT:2s}
   jwt:
     admin-secret-key: ${merchant.auth.jwt.merchant-staff-secret-base64}
     # 设置jwt过期时间
