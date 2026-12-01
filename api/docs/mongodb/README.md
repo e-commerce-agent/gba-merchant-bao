@@ -17,29 +17,37 @@
 
 ### 为什么端口是 27017 / 27018 / 27019
 
-副本集成员的地址是**互相通告**的：`mongo1` 心跳 `mongo2` 用的地址，和 IDEA 里的后端连 `mongo2` 用的是同一个字符串。因此每个节点必须在自己被通告的那个端口上监听，宿主机端口映射也必须一致，否则后端按 `mongo2:27018` 连过去会打到别的节点。
+副本集成员之间靠通告地址互相心跳：`mongo1` 连 `mongo2` 用的就是 `mongo2:27018`。所以每个容器必须在自己被通告的端口上监听，宿主机映射也用同一组端口——后端直连 `127.0.0.1:27017` 才能正好落到 `mongo1`。
 
-### 为什么后端需要 hosts 条目
+成员地址是容器名（`mongo1/mongo2/mongo3`），只在 Compose 网络内部使用；后端不走副本集发现，所以宿主机不需要解析这些名字。
 
-成员地址写成 `127.0.0.1` 会让三个容器互相连到「自己的回环」，副本集直接起不来；写成容器名又需要宿主机能解析。所以成员统一用容器名，宿主机补三条映射（见下一节）。这样后端（宿主机）和容器内部用的是同一套地址，不需要两套配置。
+## 2. 后端连接方式
 
-## 2. 前置：宿主机 hosts
+开发环境让 IDEA 里的后端直接连 Docker 里的节点，不做副本集发现。配置写在 `application-dev.yml`：
 
-**需要管理员权限的 PowerShell 执行一次**：
-
-```powershell
-Add-Content -Path "$env:SystemRoot\System32\drivers\etc\hosts" -Value "`n127.0.0.1 mongo1`n127.0.0.1 mongo2`n127.0.0.1 mongo3"
+```yaml
+merchant:
+  product:
+    catalog:
+      mode: MYSQL
+      sync-enabled: true
+      mongodb:
+        uri: "mongodb://127.0.0.1:27017/?directConnection=true"
 ```
 
-验证：
+`directConnection=true` 表示驱动只连这一个节点，不去读 `hello` 返回的成员地址，因此宿主机不需要 hosts 条目，也不需要额外 DNS。
 
-```powershell
-ping mongo1
-ping mongo2
-ping mongo3
-```
+代价是后端不参与选主：
 
-三条都应解析到 `127.0.0.1`。没配 hosts 时，后端启动不受影响，但 MongoDB 模式下的商品详情会返回 503，日志里是 `UnknownHostException: mongo1`。
+| 场景 | 直连 `127.0.0.1:27017`（当前配置） | 副本集连接串 |
+|---|---|---|
+| 日常开发、商品详情读写 | 正常 | 正常 |
+| 停掉当前主节点后自动切新主 | 不会，请求直接失败 | 会，驱动自己发现新主 |
+| 宿主机需要 hosts / DNS | 不需要 | 需要能解析 `mongo1` 等成员名 |
+
+阶段 6 的选主演示照做，分两层证明：副本集层用容器内 `mongosh` 看新主选出（不依赖后端）；应用层把 URI 端口改指新主后重启，验证读写恢复。想让后端自己跟随选主时，才需要换成副本集串 + hosts 三条，本机开发不采用。
+
+> 注意：`mongo1` 是 priority 2，正常启动时它就是主。一旦发生过选主，`27017` 可能落在从节点上，直连会报 `NotWritablePrimary` / `not master`，这时按第 6 节改端口。
 
 ## 3. 起停
 
@@ -71,13 +79,13 @@ docker exec -it gba-mongo1 mongosh --quiet --port 27017 --eval "db.hello().prima
 
 预期：三行成员，一个 `PRIMARY`、两个 `SECONDARY`，`health=1`。
 
-从宿主机直连（验证 hosts 是否生效）：
+从宿主机直连（与后端同一条连接串，验证端口映射）：
 
 ```bash
-mongosh "mongodb://mongo1:27017,mongo2:27018,mongo3:27019/?replicaSet=rs0" --quiet --eval "db.hello().primary"
+mongosh "mongodb://127.0.0.1:27017/?directConnection=true" --quiet --eval "db.hello().primary"
 ```
 
-本机没有 mongosh 时，用容器代替：
+预期返回 `mongo1:27017`。本机没有 mongosh 时，用容器代替：
 
 ```bash
 docker exec -it gba-mongo2 mongosh --quiet --port 27018 --eval "db.hello().primary"
@@ -91,19 +99,27 @@ docker exec -it gba-mongo2 mongosh --quiet --port 27018 --eval "db.hello().prima
 |---|---|---|---|
 | `mode` | `MERCHANT_PRODUCT_CATALOG_MODE` | `MYSQL` | `MYSQL` 保持现有 Redis→MySQL 目录读取；`MONGODB` 走文档副本（阶段 5 生效） |
 | `sync-enabled` | `MERCHANT_PRODUCT_SYNC_ENABLED` | `true` | 是否执行文档同步；与读取模式独立，`MYSQL` 模式下仍记录并处理同步任务（阶段 3 生效） |
-| `mongodb.uri` | `MERCHANT_PRODUCT_MONGODB_URI` | 三节点副本集串 | 复制集发现与故障转移由驱动完成 |
+| `mongodb.uri` | `MERCHANT_PRODUCT_MONGODB_URI` | 副本集串（`application-dev.yml` 覆盖为直连串） | 连哪个节点；直连不跟随选主，见第 2 节 |
 | `mongodb.database` | `MERCHANT_PRODUCT_MONGODB_DATABASE` | `gba_dev` | 与 MySQL 库同名，便于对照 |
 | `mongodb.collection` | `MERCHANT_PRODUCT_MONGODB_COLLECTION` | `product_documents` | 商品文档集合（阶段 2 建索引） |
 | `mongodb.server-selection-timeout` | `MERCHANT_PRODUCT_MONGODB_SERVER_SELECTION_TIMEOUT` | `2s` | 选主等待上限，保证 MongoDB 故障时请求有界失败 |
 | `mongodb.connect-timeout` | `MERCHANT_PRODUCT_MONGODB_CONNECT_TIMEOUT` | `2s` | 建连上限 |
 
-连接串（默认值）：
+`spring.data.mongodb.uri` 与 `spring.data.mongodb.database` 都引用上面两项，改配置只改这里一处；否则 `MongoTemplate` 会落到默认库 `test`。
+
+两处连接串：
 
 ```
+application.yml（默认，副本集发现）
 mongodb://mongo1:27017,mongo2:27018,mongo3:27019/?replicaSet=rs0&readPreference=primary&w=majority
+
+application-dev.yml（本机开发，直连单节点）
+mongodb://127.0.0.1:27017/?directConnection=true
 ```
 
-`w=majority` 与 `readPreference=primary` 直接写在 URI 上，对应阶段 3 的版本保护写入与「读主」语义。启动日志会打印当前模式：
+直连串省略了 `w=majority`、`readPreference=primary`。三节点都在时可以补回来，行为与默认一致；只起单个节点时不要加 `w=majority`，凑不够多数派会导致写入等待超时。
+
+启动日志会打印当前模式：
 
 ```
 product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
@@ -116,7 +132,9 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 | 现象 | 处理 |
 |---|---|
 | `mongo-init` 退出码非 0 | 先 `docker compose -f docker-compose.mongodb.yml ps` 看三个节点是否 healthy，再看 `logs mongo-init` |
-| 后端 `UnknownHostException: mongo1` | hosts 三条未生效 |
+| 后端 `Connection refused`（`127.0.0.1:27017`） | 容器没起或端口没映射：`docker compose -f docker-compose.mongodb.yml ps`，确认 `mongo1` 的 `27017->27017` |
+| 后端报 `NotWritablePrimary` / `not master` | 直连的节点已不是主：`docker exec -it gba-mongo1 mongosh --quiet --port 27017 --eval "db.hello().primary"` 查当前主，把 URI 端口改成那个节点再重启 |
+| 后端连上但读不到数据 | 连的是从节点，`readPreference` 默认读主：同样按上面的办法改到主节点 |
 | 端口 27017 被占用 | 本机已有独立 MongoDB 服务，先停掉；或改 compose 与 `mongodb.uri` |
 | 改过成员地址后副本集起不来 | 旧配置留在数据卷里，`down -v` 后重新 `up -d`（会丢文档，仅开发环境可接受） |
 | 只有两个 SECONDARY 没有 PRIMARY | 等 10s 左右选主；仍无主则看 `rs.status().members` 里的 `lastHeartbeatMessage` |
@@ -126,6 +144,7 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 1. `docker compose -f docker-compose.mongodb.yml ps`：三个 mongo 容器 `healthy`。
 2. `docker compose -f docker-compose.mongodb.yml logs mongo-init`：`replica set ready` 与三行成员状态。
 3. `rs.status()` 一主两从：`PRIMARY` / `SECONDARY` / `SECONDARY`。
-4. IDEA 启动日志：`product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents`。
+4. 宿主机直连：`db.hello().primary` 返回 `mongo1:27017`，证明 `127.0.0.1:27017` 映射到了主节点。
+5. IDEA 启动日志：`product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents`。
 
-选主演示（停原主、看新主、恢复）在阶段 6 统一做。
+选主演示（停原主、看新主、恢复）在阶段 6 统一做；应用层要证明读写恢复，需按第 2 节把 URI 端口改到新主。

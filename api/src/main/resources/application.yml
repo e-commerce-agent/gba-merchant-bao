@@ -33,6 +33,7 @@ spring:
       database: ${merchant.redis.database}
     mongodb:
       uri: ${merchant.product.catalog.mongodb.uri}
+      database: ${merchant.product.catalog.mongodb.database}
 
 springdoc:
   api-docs:
