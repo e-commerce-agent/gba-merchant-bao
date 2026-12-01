@@ -1,6 +1,6 @@
 # 商品目录 MongoDB 副本集（开发环境）
 
-本目录服务于《非关系型数据库技术》大作业的 MongoDB 接入。当前落地范围是阶段 1：商品目录读取开关 + 独立三节点副本集部署。文档模型、同步任务、补齐核验、MongoDB 详情读取分别在后续阶段补充。
+本目录服务于《非关系型数据库技术》大作业的 MongoDB 接入。已完成阶段 1（读取开关 + 三节点副本集）与阶段 2（商品文档模型、索引、MySQL 同步状态与 outbox 任务表）。写事务与同步重试、补齐核验、MongoDB 详情读取在后续阶段补充。
 
 ## 1. 部署拓扑
 
@@ -91,7 +91,157 @@ mongosh "mongodb://127.0.0.1:27017/?directConnection=true" --quiet --eval "db.he
 docker exec -it gba-mongo2 mongosh --quiet --port 27018 --eval "db.hello().primary"
 ```
 
-## 5. 应用侧开关
+## 5. 商品文档模型（阶段 2）
+
+集合 `product_documents`（库 `gba_dev`），**一个商品一份文档**，SKU 与结构化属性内嵌，不跨集合关联。
+
+| 字段 | BSON 类型 | 说明 |
+|---|---|---|
+| `_id` | String | 原 MySQL `product.id`，不另外生成 ObjectId |
+| `merchantId` | String | 租户隔离条件，由服务端写入，不取请求参数 |
+| `schemaVersion` | Int32 | 文档结构版本，当前 `1` |
+| `sourceRevision` | Int64 | 商品聚合版本，商品/SKU/属性/分类摘要任一变化都要推进 |
+| `productCode`、`name`、`brand`、`description`、`status` | String | 商品基本信息，`status` 存真实值 |
+| `category` | Object / null | 分类摘要：`categoryId`、`parentId`、`name`、`sortNo`、`status` |
+| `attributes` | Array | 结构化属性：`attributeId`、`name`、`value`、`searchable` |
+| `skus` | Array | 全部 SKU：`skuId`、`skuCode`、`title`、`price`、`attributes`、`status`、`createdAt`、`updatedAt` |
+| `createdAt`、`updatedAt` | Date | 取自 MySQL 行时间，UTC |
+| `projectedAt` | Date | 本次写入 MongoDB 的时间 |
+
+字段约定：
+
+- 价格用 **Decimal128**，对应 `DECIMAL(12,2)`，不丢精度；对外响应仍是字符串。
+- 时间统一 BSON Date（UTC）。MySQL 侧 `DATETIME(3)` 按 UTC 解释后再转换，不依赖 JVM 默认时区。
+- **库存、预占量、`inStock` 不写入文档**，返回响应时实时查 MySQL 库存。
+- 文档保留全部 SKU 与真实状态（含下架、停售），公开查询时才过滤 `PUBLISHED` 与 `ACTIVE`。
+- 多键唯一索引拦不住**同一文档内部**重复的 `skuId`（索引只在跨文档生效），写入前必须校验。
+
+文档示例（Extended JSON，字段与实现一致）：
+
+```json
+{
+  "_id": "2500000000000901",
+  "merchantId": "2500000000000001",
+  "schemaVersion": 1,
+  "sourceRevision": { "$numberLong": "12" },
+  "productCode": "P-DEMO-CHG-30W",
+  "name": "30W 迷你快充充电器",
+  "brand": "Gba",
+  "description": "商品描述",
+  "status": "PUBLISHED",
+  "category": {
+    "categoryId": "2500000000000101",
+    "parentId": null,
+    "name": "充电器",
+    "sortNo": 10,
+    "status": "ACTIVE"
+  },
+  "attributes": [
+    { "attributeId": "2500000000001101", "name": "充电协议", "value": "PD", "searchable": true }
+  ],
+  "skus": [
+    {
+      "skuId": "2500000000001001",
+      "skuCode": "SKU-DEMO-CHG-30W-A",
+      "title": "白色",
+      "price": { "$numberDecimal": "59.90" },
+      "attributes": { "颜色": "白色", "功率": "30W" },
+      "status": "ACTIVE",
+      "createdAt": { "$date": "2026-11-30T02:00:00Z" },
+      "updatedAt": { "$date": "2026-11-30T02:10:00Z" }
+    }
+  ],
+  "createdAt": { "$date": "2026-11-30T02:00:00Z" },
+  "updatedAt": { "$date": "2026-11-30T02:10:00Z" },
+  "projectedAt": { "$date": "2026-11-30T02:10:01Z" }
+}
+```
+
+### 索引
+
+首期只建三个，不加全文、属性搜索、分类列表索引，也不设 TTL（商品文档不能自动过期）。
+
+| 索引 | 字段 | 唯一 | 用途 |
+|---|---|---|---|
+| 默认主键 | `_id` | 是 | 按商品 ID 读取 |
+| 商户商品编码 | `merchantId + productCode` | 是 | 商户内编码唯一性及核验 |
+| 商户 SKU 标识 | `merchantId + skus.skuId` | 是（多键） | 通过 SKU ID 找到所属商品文档 |
+
+```javascript
+db.product_documents.createIndex(
+  { merchantId: 1, productCode: 1 },
+  { unique: true, name: "uk_merchant_product_code" }
+);
+db.product_documents.createIndex(
+  { merchantId: 1, "skus.skuId": 1 },
+  { unique: true, name: "uk_merchant_sku_id" }
+);
+```
+
+实现上由 `ProductDocumentIndexes.ensure()` 在启动时幂等创建（`ApplicationRunner`）。MongoDB 不可用时只打 warn，不阻断应用启动；集合不存在时建索引会顺带建集合。
+
+验证（容器内执行，不依赖宿主机 hosts）：
+
+```bash
+docker exec -it gba-mongo1 mongosh --quiet --port 27017 --eval "db.getSiblingDB('gba_dev').product_documents.getIndexes().map(i => i.name)"
+```
+
+预期三条：`_id_`、`uk_merchant_product_code`、`uk_merchant_sku_id`。
+
+证明类型真的是 Decimal128 / Int64 / Date（不是字符串）：
+
+```bash
+docker exec -it gba-mongo1 mongosh --quiet --port 27017 --eval "db.getSiblingDB('gba_dev').product_documents.aggregate([{$project:{price:{$type:{$arrayElemAt:['$skus.price',0]}},rev:{$type:'$sourceRevision'},created:{$type:'$createdAt'}}}]).toArray()"
+```
+
+预期 `price: 'decimal'`、`rev: 'long'`、`created: 'date'`。
+
+## 6. 同步状态与 outbox 任务表（阶段 2）
+
+新增两个 MySQL 表（`V12__product_catalog_mongodb_sync.sql`），**商品、SKU、属性、分类表一行不改**。
+
+`product_catalog_sync`：每个商品一行，主键就是商品 ID。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `product_id` | BIGINT | 主键，等于 `product.id` |
+| `merchant_id` | BIGINT | 租户；外键到 `merchant`，并与商品做复合外键 |
+| `target_revision` | BIGINT | MySQL 已提交的聚合版本 |
+| `synced_revision` | BIGINT | 已确认写入 MongoDB 的版本，`0` 表示从未同步 |
+| `state` | VARCHAR(16) | `PENDING` / `SYNCED` |
+| `synced_at` | DATETIME(3) | 最近一次成功写入时间，可与文档 `projectedAt` 对照 |
+| `created_at`、`updated_at` | DATETIME(3) | UTC，由应用显式写入 |
+
+`product_catalog_sync_task`：outbox 队列，一条任务对应一个待写入版本。
+
+| 字段 | 类型 | 说明 |
+|---|---|---|
+| `id` | BIGINT | 主键，应用生成 |
+| `merchant_id`、`product_id` | BIGINT | 复合外键到 `product` |
+| `target_revision` | BIGINT | 该任务要写入的版本 |
+| `status` | VARCHAR(16) | `PENDING` / `RUNNING` / `SUCCEEDED` / `FAILED` |
+| `attempts` | INT | 重试次数 |
+| `next_attempt_at` | DATETIME(3) | 下次可执行时间，支撑指数退避 |
+| `claim_owner`、`claim_expires_at` | VARCHAR(64)、DATETIME(3) | 认领者与租约；进程崩溃后租约过期可被重新认领 |
+| `last_error` | VARCHAR(512) | 最近一次失败原因，便于截图与排错 |
+| `created_at`、`updated_at` | DATETIME(3) | UTC，由应用显式写入 |
+
+设计要点：
+
+- `UNIQUE (product_id, target_revision)`：同一版本只会有一条任务，重试复用同一行，不会因重试堆出重复任务。
+- 任务**不存快照内容**：快照由 `product_id + target_revision` 从 MySQL 重建，任务表只保留"要同步到哪个版本"，既小又能防漂移。
+- `CHECK (synced_revision <= target_revision)`：版本只进不退，防止把尚未提交的版本记成已同步。
+- 索引：`idx_catalog_task_due(status, next_attempt_at, id)` 支撑取到期任务；`idx_catalog_task_product(merchant_id, product_id)` 支撑按商品排查积压。
+- 不设计物理删除：商品只有状态变化，两张表随商品长期存在。
+
+验证：
+
+```bash
+docker exec -i gba-dev-mysql-1 mysql -udev_admin -p123456 -Dgba_dev -e "SHOW TABLES LIKE 'product_catalog%';"
+docker exec -i gba-dev-mysql-1 mysql -udev_admin -p123456 -Dgba_dev -e "SHOW CREATE TABLE product_catalog_sync\G"
+```
+
+## 7. 应用侧开关
 
 配置前缀 `merchant.product.catalog`，定义在 `application.yml`，`ProductCatalogProperties` 绑定。
 
@@ -127,7 +277,7 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 
 **MongoDB 不开机时**：`MongoClient` 是懒连接，应用照常启动；只有真正发起读写且超过 2s 才会抛 `MongoTimeoutException`。因此日常只开 MySQL/Redis 的开发方式不变。
 
-## 6. 排错
+## 8. 排错
 
 | 现象 | 处理 |
 |---|---|
@@ -139,12 +289,20 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 | 改过成员地址后副本集起不来 | 旧配置留在数据卷里，`down -v` 后重新 `up -d`（会丢文档，仅开发环境可接受） |
 | 只有两个 SECONDARY 没有 PRIMARY | 等 10s 左右选主；仍无主则看 `rs.status().members` 里的 `lastHeartbeatMessage` |
 
-## 7. 阶段 1 截图清单
+## 9. 截图清单
+
+阶段 1：
 
 1. `docker compose -f docker-compose.mongodb.yml ps`：三个 mongo 容器 `healthy`。
 2. `docker compose -f docker-compose.mongodb.yml logs mongo-init`：`replica set ready` 与三行成员状态。
 3. `rs.status()` 一主两从：`PRIMARY` / `SECONDARY` / `SECONDARY`。
 4. 宿主机直连：`db.hello().primary` 返回 `mongo1:27017`，证明 `127.0.0.1:27017` 映射到了主节点。
 5. IDEA 启动日志：`product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents`。
+
+阶段 2：
+
+6. IDEA 启动日志：`product document indexes ready on gba_dev/product_documents`。
+7. `db.product_documents.getIndexes()`：`_id_`、`uk_merchant_product_code`、`uk_merchant_sku_id`。
+8. `SHOW TABLES LIKE 'product_catalog%'` 与 `SHOW CREATE TABLE product_catalog_sync\G`：两张表与约束。
 
 选主演示（停原主、看新主、恢复）在阶段 6 统一做；应用层要证明读写恢复，需按第 2 节把 URI 端口改到新主。
