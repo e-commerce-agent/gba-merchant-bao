@@ -39,6 +39,7 @@ public class ProductDocumentStore {
                 .withWriteConcern(WriteConcern.MAJORITY.withWTimeout(WRITE_TIMEOUT_MILLIS, TimeUnit.MILLISECONDS));
         var bson = new Document();
         mongo.getConverter().write(document, bson);
+        bson.remove("_class");
         var newerOrMissing = Filters.and(
                 Filters.eq("_id", document.id()),
                 Filters.or(Filters.lt("sourceRevision", document.sourceRevision()),
