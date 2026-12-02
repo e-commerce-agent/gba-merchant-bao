@@ -165,7 +165,9 @@ docker exec -it gba-mongo2 mongosh --quiet --port 27018 --eval "db.hello().prima
 |---|---|---|---|
 | 默认主键 | `_id` | 是 | 按商品 ID 读取 |
 | 商户商品编码 | `merchantId + productCode` | 是 | 商户内编码唯一性及核验 |
-| 商户 SKU 标识 | `merchantId + skus.skuId` | 是（多键） | 通过 SKU ID 找到所属商品文档 |
+| 商户 SKU 标识 | `merchantId + skus.skuId` | 是（多键，**部分索引**） | 通过 SKU ID 找到所属商品文档 |
+
+**SKU 索引必须带部分过滤条件** `{"skus.0": {"$exists": true}}`：没有 SKU 的商品（如待上架的空壳商品）在唯一多键索引里会被写成同一个 `undefined` 条目，第二个空 SKU 文档插入时会直接报 E11000 重复键。加部分索引后，只有真正带 SKU 的文档参与唯一约束。
 
 ```javascript
 db.product_documents.createIndex(
@@ -174,11 +176,12 @@ db.product_documents.createIndex(
 );
 db.product_documents.createIndex(
   { merchantId: 1, "skus.skuId": 1 },
-  { unique: true, name: "uk_merchant_sku_id" }
+  { unique: true, name: "uk_merchant_sku_id",
+    partialFilterExpression: { "skus.0": { $exists: true } } }
 );
 ```
 
-实现上由 `ProductDocumentIndexes.ensure()` 在启动时幂等创建（`ApplicationRunner`）。MongoDB 不可用时只打 warn，不阻断应用启动；集合不存在时建索引会顺带建集合。
+实现上由 `ProductDocumentIndexes.ensure()` 在启动时幂等创建（`ApplicationRunner`）：索引定义与库里不一致时会先 drop 再建（例如早期没加部分过滤条件的版本升级上来）。MongoDB 不可用时只打 warn，不阻断应用启动；集合不存在时建索引会顺带建集合。
 
 验证（容器内执行，不依赖宿主机 hosts）：
 
@@ -314,7 +317,66 @@ docker exec gba-mongo1 mongosh --quiet --port 27017 --eval "printjson(db.getSibl
 
 预期：`target_revision == synced_revision`、`state=SYNCED`、任务是 `SUCCEEDED`；文档里 `sourceRevision` 与表里一致，`skus` 为嵌入数组。
 
-## 8. 应用侧开关
+## 8. 补齐、核验与模式切换（阶段 4）
+
+### 命令
+
+`com.gba.merchantbao.maintenance.ProductCatalogMaintenanceCli`，三个动作，必须指定商户：
+
+| 动作 | 作用 |
+|---|---|
+| `verify` | 只读比对，不改任何数据 |
+| `backfill` | 重建文档；带 `--repair-only` 只修核验发现的问题，不带则全量重写 |
+| `evict-cache` | 让该商户的商品缓存整体失效（bump 商户版本，旧键不再可达） |
+
+IDEA 跑法：Run/Debug Configurations 新建一个 Application，Main class 选上面这个类，Program arguments 填 `verify --merchant=1000000000000001`。命令行等价形式：
+
+```bash
+java -cp "api/target/classes;<依赖>" com.gba.merchantbao.maintenance.ProductCatalogMaintenanceCli verify --merchant=1000000000000001
+```
+
+CLI 复用应用上下文（同一套 Flyway、数据源、MongoDB 配置），只额外做两件事：`server.port=0` 避开正在运行的后端，`sync-enabled=false` 让后台 worker 不在维护期间抢任务。
+
+### 核验判定
+
+逐商品比对「MySQL 当前快照」与「MongoDB 文档」，按顺序给出唯一结论：
+
+| 结论 | 含义 |
+|---|---|
+| `MISSING_PRODUCT` | MySQL 里查不到该商品 |
+| `NEVER_SYNCED` | 有商品但 `product_catalog_sync` 没有对应行（历史数据、从未写过） |
+| `MISSING_DOCUMENT` | 状态行有版本，但集合里没有文档（被手工删除或写入失败） |
+| `VERSION_LAG` | `target_revision != synced_revision`，任务还没跑完 |
+| `VERSION_MISMATCH` | 文档 `sourceRevision` 与 `target_revision` 不一致 |
+| `CONTENT_MISMATCH` | 版本一致但内容不同（直接改库、没走同步） |
+
+内容比对字段：`productCode`、`name`、`brand`、`description`、`status`、`category`（id/parentId/name/sortNo/status）、`attributes`（id/name/value/searchable）、`skus`（skuId、skuCode、title、price、status、规格属性、createdAt、updatedAt）。**只比文档数量、或只看任务队列是否为空，都不算核验**。
+
+### 补齐
+
+- `backfill --repair-only`：先核验，只对不一致的商品推进一版并立即同步，一致的跳过。可反复执行，第二次起 `repaired=0`。
+- `backfill`（不带参数）：全部商品各推进一版并重写文档，用于结构升级或首次接入。
+- **为什么必须推进版本**：MongoDB 写入带版本守卫（只有 `sourceRevision < 新版本` 才覆盖），同版本重写会被守卫挡掉。推进一版才能覆盖"内容变了但版本号没变"的文档。
+- 每个商品的「推进版本 + 写任务」在一个短事务里（`TransactionTemplate`），同步在事务外执行；单个商品失败不影响其余商品。
+
+### 切换到 MongoDB 模式的顺序
+
+1. 确认副本集可用：`rs.status()` 一个 PRIMARY、两个 SECONDARY。
+2. `backfill --repair-only` 补齐历史商品，等积压任务跑完。
+3. `verify` 必须 `issues=0`。
+4. 处理窗口内的并发变更：维护期间如果有商家改商品，再跑一次 `verify`，直到连续一次为 0。
+5. `evict-cache` 让旧缓存不可达。
+6. 把 `merchant.product.catalog.mode` 改成 `MONGODB` 并重启，读取改走文档。
+
+切回 `MYSQL` 只是改配置重启，**不依赖 MongoDB 是否可用**；切回后同样要 `evict-cache`，避免把文档来源的旧缓存当成 MySQL 结果。
+
+### 本阶段实测
+
+- 25 个商品中 24 个 `NEVER_SYNCED`，`backfill --repair-only` 一次修完，`verify` 变成 25/25 一致。
+- 直接 `UPDATE product SET brand='DriftBrand'`（绕过接口）后 `verify` 报 `CONTENT_MISMATCH ... detail=brand`，此时版本号都是 4；`backfill --repair-only` 修 1 个，`verify` 恢复 0。
+- 发现并修复：**没有 SKU 的商品写不进 MongoDB**（唯一多键索引把空数组都当成同一个 `undefined`），改成部分索引后解决，见第 5 节索引小节。
+
+## 9. 应用侧开关
 
 配置前缀 `merchant.product.catalog`，定义在 `application.yml`，`ProductCatalogProperties` 绑定。
 
@@ -350,7 +412,7 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 
 **MongoDB 不开机时**：`MongoClient` 是懒连接，应用照常启动；只有真正发起读写且超过 2s 才会抛 `MongoTimeoutException`。因此日常只开 MySQL/Redis 的开发方式不变。
 
-## 9. 排错
+## 10. 排错
 
 | 现象 | 处理 |
 |---|---|
@@ -362,7 +424,7 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 | 改过成员地址后副本集起不来 | 旧配置留在数据卷里，`down -v` 后重新 `up -d`（会丢文档，仅开发环境可接受） |
 | 只有两个 SECONDARY 没有 PRIMARY | 等 10s 左右选主；仍无主则看 `rs.status().members` 里的 `lastHeartbeatMessage` |
 
-## 10. 截图清单
+## 11. 截图清单
 
 阶段 1：
 
@@ -384,5 +446,12 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 10. 查 `product_catalog_sync_task`：该版本任务为 `SUCCEEDED`。
 11. `db.product_documents.findOne({_id:'2500000000000202'})`：文档内容与 `sourceRevision`。
 12. （故障演示，可选）停掉 `gba-mongo1/2/3` 后改商品：任务变 `FAILED`、`last_error` 有内容；启动 MongoDB 后等待 5~10 秒，任务自动转 `SUCCEEDED`。
+
+阶段 4：
+
+13. `verify` 输出：`products: 25`、`consistent: 25`、`issues: 0`、`RESULT: consistent`。
+14. 直接改库制造漂移：`UPDATE product SET brand='DriftBrand' WHERE id=2500000000000202;` 后跑 `verify` → `CONTENT_MISMATCH`、`detail=brand`。
+15. `backfill --repair-only` 输出：`repaired: 1`、`skipped: 24`、`failed: 0`。
+16. 再跑 `verify` → 回到 `issues: 0`；同时 `db.product_documents.getIndexes()` 里 `uk_merchant_sku_id` 带 `partialFilterExpression`。
 
 选主演示（停原主、看新主、恢复）在阶段 6 统一做；应用层要证明读写恢复，需按第 2 节把 URI 端口改到新主。

@@ -1,5 +1,6 @@
 package com.gba.merchantbao.product.mapper;
 
+import com.gba.merchantbao.product.sync.ProductCatalogSyncState;
 import com.gba.merchantbao.product.sync.SyncTaskRow;
 import org.apache.ibatis.annotations.Mapper;
 import org.apache.ibatis.annotations.Param;
@@ -19,6 +20,10 @@ public interface ProductCatalogSyncMapper {
                    @Param("targetRevision") long targetRevision, @Param("now") LocalDateTime now);
 
     List<Long> productIdsInCategory(@Param("merchantId") long merchantId, @Param("categoryId") long categoryId);
+
+    List<Long> productIds(@Param("merchantId") long merchantId);
+
+    ProductCatalogSyncState findState(@Param("merchantId") long merchantId, @Param("productId") long productId);
 
     int markSynced(@Param("merchantId") long merchantId, @Param("productId") long productId,
                    @Param("revision") long revision, @Param("now") LocalDateTime now);

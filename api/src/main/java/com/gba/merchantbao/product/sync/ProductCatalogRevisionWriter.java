@@ -25,12 +25,17 @@ public class ProductCatalogRevisionWriter {
     }
 
     public void advance(long merchantId, long productId) {
+        advanceOnly(merchantId, productId);
+        trigger.afterCommit(merchantId, productId);
+    }
+
+    public long advanceOnly(long merchantId, long productId) {
         var now = LocalDateTime.now(clock);
         syncStates.advanceRevision(merchantId, productId, now);
         Long target = syncStates.findTargetRevision(merchantId, productId);
-        if (target == null) return;
+        if (target == null) return 0;
         syncStates.insertTask(ids.nextId(), merchantId, productId, target, now);
-        trigger.afterCommit(merchantId, productId);
+        return target;
     }
 
     public int advanceAllInCategory(long merchantId, long categoryId) {

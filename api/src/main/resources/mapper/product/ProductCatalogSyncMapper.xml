@@ -25,6 +25,16 @@
     SELECT id FROM product WHERE merchant_id=#{merchantId} AND category_id=#{categoryId} ORDER BY id
   </select>
 
+  <select id="productIds" resultType="long" flushCache="true" useCache="false">
+    SELECT id FROM product WHERE merchant_id=#{merchantId} ORDER BY id
+  </select>
+
+  <select id="findState" resultType="com.gba.merchantbao.product.sync.ProductCatalogSyncState" flushCache="true" useCache="false">
+    SELECT product_id,merchant_id,target_revision,synced_revision,state,synced_at
+      FROM product_catalog_sync
+     WHERE merchant_id=#{merchantId} AND product_id=#{productId}
+  </select>
+
   <update id="markSynced">
     UPDATE product_catalog_sync
        SET synced_revision=GREATEST(synced_revision,#{revision}),
