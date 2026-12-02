@@ -1,6 +1,6 @@
 # 商品目录 MongoDB 副本集（开发环境）
 
-本目录服务于《非关系型数据库技术》大作业的 MongoDB 接入。已完成阶段 1（读取开关 + 三节点副本集）、阶段 2（商品文档模型、索引、MySQL 同步状态与 outbox 任务表）、阶段 3（写事务 + 聚合版本 + 同步与重试）。补齐核验与模式切换、MongoDB 详情读取在后续阶段补充。
+本目录服务于《非关系型数据库技术》大作业的 MongoDB 接入。六个阶段均已落地：① 读取开关 + 三节点副本集 ② 商品文档模型、索引、同步状态与 outbox 任务表 ③ 写事务 + 聚合版本 + 同步与重试 ④ 补齐、核验与模式切换 ⑤ 公开详情读取（缓存版本校验 + 实时库存） ⑥ 选主演示。选主操作手册单独放在 [failover-demo.md](failover-demo.md)。
 
 ## 1. 部署拓扑
 
@@ -521,5 +521,14 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 19. 停三个 mongo 容器后再请求同一路径 → 仍 200（缓存通过同步与版本校验）。
 20. 清掉该商户缓存后再请求 → 503，响应体 `{"code":10601,"message":"product catalog unavailable"}`。
 21. 启动 mongo 后请求 → 200 自动恢复；请求未上架商品 `2500000000000201` → 404。
+
+阶段 6（完整命令与预期输出见 [failover-demo.md](failover-demo.md)）：
+
+22. `rs.status()`：`mongo1` PRIMARY、另两个 SECONDARY，三个 `health=1`。
+23. `docker stop gba-mongo1` 后，从节点视角 `db.hello().primary` = `mongo2:27018`。
+24. 12 秒后再看：原主 `(not reachable/healthy) health=0`；新主写入探测 `inserted=1`。
+25. 停原主 + 清缓存后请求 → 503 / 10601；恢复原主后 → 200。
+26. `docker start gba-mongo1` 等 15 秒：主节点回到 `mongo1:27017`，三成员 `health=1`。
+27. 应用请求同一路径恢复 200，`docker compose ps` 三个 healthy。
 
 选主演示（停原主、看新主、恢复）在阶段 6 统一做；应用层要证明读写恢复，需按第 2 节把 URI 端口改到新主。
