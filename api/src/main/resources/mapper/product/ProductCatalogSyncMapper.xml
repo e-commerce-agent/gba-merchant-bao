@@ -1,0 +1,70 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE mapper PUBLIC "-//mybatis.org//DTD Mapper 3.0//EN" "https://mybatis.org/dtd/mybatis-3-mapper.dtd">
+<mapper namespace="com.gba.merchantbao.product.mapper.ProductCatalogSyncMapper">
+
+  <insert id="advanceRevision">
+    INSERT INTO product_catalog_sync
+      (product_id,merchant_id,target_revision,synced_revision,state,synced_at,created_at,updated_at)
+    VALUES (#{productId},#{merchantId},1,0,'PENDING',NULL,#{now},#{now})
+    ON DUPLICATE KEY UPDATE target_revision=target_revision+1,state='PENDING',updated_at=#{now}
+  </insert>
+
+  <select id="findTargetRevision" resultType="java.lang.Long" flushCache="true" useCache="false">
+    SELECT target_revision FROM product_catalog_sync WHERE merchant_id=#{merchantId} AND product_id=#{productId}
+  </select>
+
+  <insert id="insertTask">
+    INSERT INTO product_catalog_sync_task
+      (id,merchant_id,product_id,target_revision,status,attempts,next_attempt_at,
+       claim_owner,claim_expires_at,last_error,created_at,updated_at)
+    VALUES (#{id},#{merchantId},#{productId},#{targetRevision},'PENDING',0,#{now},
+       NULL,NULL,NULL,#{now},#{now})
+  </insert>
+
+  <select id="productIdsInCategory" resultType="long" flushCache="true" useCache="false">
+    SELECT id FROM product WHERE merchant_id=#{merchantId} AND category_id=#{categoryId} ORDER BY id
+  </select>
+
+  <update id="markSynced">
+    UPDATE product_catalog_sync
+       SET synced_revision=GREATEST(synced_revision,#{revision}),
+           state=IF(target_revision&lt;=GREATEST(synced_revision,#{revision}),'SYNCED','PENDING'),
+           synced_at=#{now},
+           updated_at=#{now}
+     WHERE merchant_id=#{merchantId} AND product_id=#{productId}
+  </update>
+
+  <update id="completeTasks">
+    UPDATE product_catalog_sync_task
+       SET status='SUCCEEDED',claim_owner=NULL,claim_expires_at=NULL,last_error=NULL,updated_at=#{now}
+     WHERE merchant_id=#{merchantId} AND product_id=#{productId}
+       AND target_revision&lt;=#{revision} AND status&lt;&gt;'SUCCEEDED'
+  </update>
+
+  <update id="requeueExpiredClaims">
+    UPDATE product_catalog_sync_task
+       SET status='PENDING',claim_owner=NULL,claim_expires_at=NULL,updated_at=#{now}
+     WHERE status='RUNNING' AND claim_expires_at IS NOT NULL AND claim_expires_at&lt;#{now}
+  </update>
+
+  <select id="findDueTasks" resultType="com.gba.merchantbao.product.sync.SyncTaskRow" flushCache="true" useCache="false">
+    SELECT id,merchant_id,product_id,target_revision,status,attempts
+      FROM product_catalog_sync_task
+     WHERE status IN ('PENDING','FAILED') AND next_attempt_at&lt;=#{now}
+     ORDER BY next_attempt_at,id LIMIT #{limit}
+  </select>
+
+  <update id="claim">
+    UPDATE product_catalog_sync_task
+       SET status='RUNNING',claim_owner=#{owner},claim_expires_at=#{leaseUntil},updated_at=#{now}
+     WHERE id=#{id} AND status IN ('PENDING','FAILED')
+  </update>
+
+  <update id="markFailed">
+    UPDATE product_catalog_sync_task
+       SET status='FAILED',attempts=#{attempts},next_attempt_at=#{nextAttemptAt},
+           claim_owner=NULL,claim_expires_at=NULL,last_error=#{error},updated_at=#{now}
+     WHERE id=#{id}
+  </update>
+
+</mapper>

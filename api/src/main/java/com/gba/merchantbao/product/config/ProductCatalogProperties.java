@@ -13,6 +13,8 @@ public class ProductCatalogProperties {
 
     private Mode mode = Mode.MYSQL;
     private boolean syncEnabled = true;
+    private long syncPollMillis = 5000;
+    private int syncBatchSize = 20;
     private Mongo mongodb = new Mongo();
 
     public enum Mode { MYSQL, MONGODB }

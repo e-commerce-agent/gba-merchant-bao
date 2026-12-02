@@ -86,6 +86,9 @@ merchant:
       mode: ${MERCHANT_PRODUCT_CATALOG_MODE:MYSQL}
       # 商品变更后是否执行文档同步；与读取模式独立，MYSQL 模式下也照常记录并处理同步任务。
       sync-enabled: ${MERCHANT_PRODUCT_SYNC_ENABLED:true}
+      # 后台补偿轮询间隔与单轮最多处理的任务数。
+      sync-poll-millis: ${MERCHANT_PRODUCT_SYNC_POLL_MILLIS:5000}
+      sync-batch-size: ${MERCHANT_PRODUCT_SYNC_BATCH_SIZE:20}
       mongodb:
         # 三节点副本集，成员名与端口须与 docker-compose.mongodb.yml 一致。
         uri: "${MERCHANT_PRODUCT_MONGODB_URI:mongodb://mongo1:27017,mongo2:27018,mongo3:27019/?replicaSet=rs0&readPreference=primary&w=majority}"

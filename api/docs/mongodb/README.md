@@ -1,6 +1,6 @@
 # 商品目录 MongoDB 副本集（开发环境）
 
-本目录服务于《非关系型数据库技术》大作业的 MongoDB 接入。已完成阶段 1（读取开关 + 三节点副本集）与阶段 2（商品文档模型、索引、MySQL 同步状态与 outbox 任务表）。写事务与同步重试、补齐核验、MongoDB 详情读取在后续阶段补充。
+本目录服务于《非关系型数据库技术》大作业的 MongoDB 接入。已完成阶段 1（读取开关 + 三节点副本集）、阶段 2（商品文档模型、索引、MySQL 同步状态与 outbox 任务表）、阶段 3（写事务 + 聚合版本 + 同步与重试）。补齐核验与模式切换、MongoDB 详情读取在后续阶段补充。
 
 ## 1. 部署拓扑
 
@@ -241,7 +241,80 @@ docker exec -i gba-dev-mysql-1 mysql -udev_admin -p123456 -Dgba_dev -e "SHOW TAB
 docker exec -i gba-dev-mysql-1 mysql -udev_admin -p123456 -Dgba_dev -e "SHOW CREATE TABLE product_catalog_sync\G"
 ```
 
-## 7. 应用侧开关
+## 7. 写入、版本与同步重试（阶段 3）
+
+### 一次商品写入发生了什么
+
+```
+ProductCommandService 方法（@Transactional）
+   ├─ 写商品 / SKU / 属性 / 分类（MySQL）
+   ├─ product_catalog_sync：target_revision + 1（INSERT ... ON DUPLICATE KEY UPDATE）
+   ├─ product_catalog_sync_task：插入一条 PENDING 任务（版本 = 新 target）
+   └─ 登记 afterCompletion 回调
+提交成功
+   └─ afterCompletion(STATUS_COMMITTED)
+        ├─ 读事务内取「当前 target + 商品/SKU/属性/分类行」→ 快照，sourceRevision = target
+        ├─ MongoDB replaceOne（版本守卫 + w=majority + 2s wtimeout）
+        └─ 回写 synced_revision、把该版本及以下任务置 SUCCEEDED、bump 商户缓存
+```
+
+- 事务回滚时 `afterCompletion(STATUS_ROLLED_BACK)` 直接返回，**不会**发出同步，任务随事务一起消失。
+- 同一事务内多次修改同一商品只登记一次回调（线程内按产品去重），不会重复建快照。
+
+### 版本语义
+
+| 字段 | 含义 |
+|---|---|
+| `target_revision` | MySQL 已提交到第几版；每次写入 +1，只增不减 |
+| `synced_revision` | MongoDB 已确认写到第几版 |
+| `state` | `target_revision <= synced_revision` 时为 `SYNCED`，否则 `PENDING` |
+
+`markSynced` 用 `GREATEST(synced_revision, :revision)`，并靠 MySQL 单表 UPDATE 从左到右赋值把 `state` 一次算对（已实测：写 1 后 target=2 时仍是 `PENDING`，写 2 后变 `SYNCED`）。
+
+### MongoDB 写入的版本守卫
+
+```java
+filter = { _id: 商品ID, $or: [ { sourceRevision: { $lt: 新版本 } }, { sourceRevision: { $exists: false } } ] }
+replaceOne(filter, 文档)      // 命中即覆盖
+未命中 → insertOne(文档)      // 文档不存在时插入；若已存在更新版本则重复键，视为「别人已经写了更新的」，本地放弃
+```
+
+实测结果：先写 rev12 → 成功；再写 rev11 → 返回 false，库里仍是 rev12；再写 rev13 → 覆盖成 rev13。旧任务、乱序重试都不会让文档倒退。
+
+### 重试与崩溃恢复
+
+- 后台 `ProductCatalogSyncWorker` 每 5 秒（`sync-poll-millis`）取一批到期任务（`sync-batch-size`，默认 20）。
+- 认领用租约：`status=RUNNING` + `claim_owner` + `claim_expires_at=now+30s`；进程崩溃后租约过期，下一轮 `requeueExpiredClaims` 把任务放回 `PENDING`。
+- 失败：`attempts+1`、`next_attempt_at = now + 2s × 2^(attempts-1)`（上限 60 秒）、`last_error` 截断 512 字符。
+- 重启后无需人工干预：未完成任务本来就躺在表里，第一轮轮询就会继续处理。
+- 成功一轮会把 `target_revision <= synced_revision` 的任务全部置 `SUCCEEDED`，积压的旧版本不会残留。
+
+### 覆盖范围
+
+会推进版本并触发同步的写操作：
+
+- 创建商品、修改商品基本信息（含换分类）、上架、下架、停售（连带停售 SKU）
+- 新增 SKU、修改 SKU（标题/价格/规格/状态）
+- 整体替换商品结构化属性
+- 修改分类的名称/排序/状态 → 该分类下**所有商品**逐个推进版本
+
+`createCategory` 不触发：新建分类时没有商品引用它。
+
+### 验证
+
+改一个已存在的商品（例如把 2500000000000202 改个名字），然后：
+
+```bash
+docker exec -i gba-dev-mysql-1 mysql -udev_admin -p123456 -Dgba_dev -e "
+SELECT product_id,target_revision,synced_revision,state,synced_at FROM product_catalog_sync WHERE product_id=2500000000000202;
+SELECT target_revision,status,attempts,last_error FROM product_catalog_sync_task WHERE product_id=2500000000000202 ORDER BY target_revision;"
+
+docker exec gba-mongo1 mongosh --quiet --port 27017 --eval "printjson(db.getSiblingDB('gba_dev').product_documents.findOne({_id:'2500000000000202'},{sourceRevision:1,name:1,skus:1,projectedAt:1}))"
+```
+
+预期：`target_revision == synced_revision`、`state=SYNCED`、任务是 `SUCCEEDED`；文档里 `sourceRevision` 与表里一致，`skus` 为嵌入数组。
+
+## 8. 应用侧开关
 
 配置前缀 `merchant.product.catalog`，定义在 `application.yml`，`ProductCatalogProperties` 绑定。
 
@@ -277,7 +350,7 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 
 **MongoDB 不开机时**：`MongoClient` 是懒连接，应用照常启动；只有真正发起读写且超过 2s 才会抛 `MongoTimeoutException`。因此日常只开 MySQL/Redis 的开发方式不变。
 
-## 8. 排错
+## 9. 排错
 
 | 现象 | 处理 |
 |---|---|
@@ -289,7 +362,7 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 | 改过成员地址后副本集起不来 | 旧配置留在数据卷里，`down -v` 后重新 `up -d`（会丢文档，仅开发环境可接受） |
 | 只有两个 SECONDARY 没有 PRIMARY | 等 10s 左右选主；仍无主则看 `rs.status().members` 里的 `lastHeartbeatMessage` |
 
-## 9. 截图清单
+## 10. 截图清单
 
 阶段 1：
 
@@ -304,5 +377,12 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 6. IDEA 启动日志：`product document indexes ready on gba_dev/product_documents`。
 7. `db.product_documents.getIndexes()`：`_id_`、`uk_merchant_product_code`、`uk_merchant_sku_id`。
 8. `SHOW TABLES LIKE 'product_catalog%'` 与 `SHOW CREATE TABLE product_catalog_sync\G`：两张表与约束。
+
+阶段 3：
+
+9. 改一个商品后查 `product_catalog_sync`：`target_revision = synced_revision`、`state=SYNCED`。
+10. 查 `product_catalog_sync_task`：该版本任务为 `SUCCEEDED`。
+11. `db.product_documents.findOne({_id:'2500000000000202'})`：文档内容与 `sourceRevision`。
+12. （故障演示，可选）停掉 `gba-mongo1/2/3` 后改商品：任务变 `FAILED`、`last_error` 有内容；启动 MongoDB 后等待 5~10 秒，任务自动转 `SUCCEEDED`。
 
 选主演示（停原主、看新主、恢复）在阶段 6 统一做；应用层要证明读写恢复，需按第 2 节把 URI 端口改到新主。
