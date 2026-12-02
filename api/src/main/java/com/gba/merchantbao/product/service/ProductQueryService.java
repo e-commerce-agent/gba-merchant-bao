@@ -7,6 +7,7 @@ import com.gba.merchantbao.auth.util.AuthInput;
 import com.gba.merchantbao.inventory.service.InventoryAvailabilityQueryService;
 import com.gba.merchantbao.product.cache.ProductCatalog;
 import com.gba.merchantbao.product.cache.ProductCacheStore;
+import com.gba.merchantbao.product.config.ProductCatalogProperties;
 import com.gba.merchantbao.product.entity.ProductAttributeRow;
 import com.gba.merchantbao.product.entity.ProductCategoryRow;
 import com.gba.merchantbao.product.entity.ProductRow;
@@ -49,10 +50,13 @@ public class ProductQueryService {
     private final TenantResolver tenants;
     private final ObjectProvider<ProductCacheStore> cache;
     private final InventoryAvailabilityQueryService availability;
+    private final ProductCatalogProperties catalogProperties;
+    private final ProductCatalogMongoReader mongoReader;
 
     public ProductQueryService(ProductMapper products, ProductSkuMapper skus, ProductAttributeMapper attributes,
                                ProductCategoryMapper categories, TenantResolver tenants,
-                               ObjectProvider<ProductCacheStore> cache, InventoryAvailabilityQueryService availability) {
+                               ObjectProvider<ProductCacheStore> cache, InventoryAvailabilityQueryService availability,
+                               ProductCatalogProperties catalogProperties, ProductCatalogMongoReader mongoReader) {
         this.products = products;
         this.skus = skus;
         this.attributes = attributes;
@@ -60,6 +64,8 @@ public class ProductQueryService {
         this.tenants = tenants;
         this.cache = cache;
         this.availability = availability;
+        this.catalogProperties = catalogProperties;
+        this.mongoReader = mongoReader;
     }
 
     /** Resolved merchant facts for the future read-only product Tool; identity comes from the caller's trusted context. */
@@ -91,8 +97,9 @@ public class ProductQueryService {
     }
 
     public PublicProductView publicProduct(String storeSlug, long productId) {
-        ProductCacheStore store = cache.getIfAvailable();
         long merchantId = requireStore(storeSlug);
+        if (catalogProperties.mongoReadEnabled()) return mongoReader.product(merchantId, productId);
+        ProductCacheStore store = cache.getIfAvailable();
         if (store != null) {
             var hit = store.readProduct(merchantId, productId);
             if (hit != null) return withAvailability(merchantId, List.of(hit)).getFirst();
@@ -105,8 +112,9 @@ public class ProductQueryService {
     }
 
     public PublicSkuView publicSku(String storeSlug, long skuId) {
-        ProductCacheStore store = cache.getIfAvailable();
         long merchantId = requireStore(storeSlug);
+        if (catalogProperties.mongoReadEnabled()) return mongoReader.sku(merchantId, skuId);
+        ProductCacheStore store = cache.getIfAvailable();
         if (store != null) {
             var hit = store.readSku(merchantId, skuId);
             if (hit != null) return hit.withAvailability(availability.inStock(merchantId, List.of(skuId)).get(skuId));

@@ -376,7 +376,67 @@ CLI 复用应用上下文（同一套 Flyway、数据源、MongoDB 配置），�
 - 直接 `UPDATE product SET brand='DriftBrand'`（绕过接口）后 `verify` 报 `CONTENT_MISMATCH ... detail=brand`，此时版本号都是 4；`backfill --repair-only` 修 1 个，`verify` 恢复 0。
 - 发现并修复：**没有 SKU 的商品写不进 MongoDB**（唯一多键索引把空数组都当成同一个 `undefined`），改成部分索引后解决，见第 5 节索引小节。
 
-## 9. 应用侧开关
+## 9. 公开详情读取路径（阶段 5）
+
+只替换**公开商品详情**与**公开 SKU 详情**的目录来源；商品列表、员工查询、认证仍走原路径。
+
+### 请求时序（MongoDB 模式）
+
+```
+公开详情请求
+  └─ 解析 storeSlug → merchantId（Redis 映射 / merchant 表，属店铺定位，不算目录回源）
+      └─ 读 MySQL product_catalog_sync
+          ├─ 无行 或 target != synced ───────────────► 503（无法确认已同步）
+          └─ 已追平
+              └─ 读 Redis 缓存（kind=product:doc / sku:doc）
+                  ├─ 命中且 source=MONGODB 且 sourceRevision == target
+                  │     └─ 补实时库存 → 200（不再访问 MongoDB）
+                  └─ 未命中 / 来源不符 / 版本不符
+                      └─ 读 MongoDB 文档
+                          ├─ 连接失败 ────────────────► 503
+                          ├─ 文档缺失 / 版本不符 ──────► 503
+                          ├─ merchantId 不符 ──────────► 404
+                          ├─ status != PUBLISHED ──────► 404
+                          └─ 通过校验 → 回填缓存（带 sourceRevision）→ 补库存 → 200
+```
+
+**缓存命中也先查同步状态**：`product_catalog_sync` 是每次请求都要读的 MySQL 元数据，不能只靠 Redis 的商户版本号判断"已同步"。
+
+### 状态码
+
+| 情况 | 结果 |
+|---|---|
+| 已同步、可见、文档版本一致 | 200（`inStock` 来自 MySQL 实时库存） |
+| 商品未上架 / SKU 停售 / 跨商户 | 404 |
+| 无同步状态行、`target != synced`、文档缺失、文档版本不符、MongoDB 连接失败且无有效缓存 | 503 / `10601 product catalog unavailable` |
+| 不存在的商品 ID / SKU ID | 503（同步情况无法确认，不误判为 404） |
+
+### 缓存格式
+
+MongoDB 模式用**新的缓存 kind**，与 MySQL 模式的旧键完全隔离：
+
+| 键片段 | 内容 |
+|---|---|
+| `...:product:doc:<productId>` | `{source:"MONGODB", sourceRevision:<target>, payload:{...}}` |
+| `...:sku:doc:<skuId>` | `{source, sourceRevision, productId, payload}` |
+
+- 旧格式（`kind=product` / `kind=sku`）在 MongoDB 模式下永远读不到，等价于未命中。
+- 缓存值里带 `sourceRevision`；与 MySQL 当前 `target_revision` 不同就当作未命中，因此"写成功但缓存失效失败"也不会返回旧内容。
+- 缓存不保存 `inStock`，每次响应现场查库存。
+- Redis 故障时读入口全部退化为未命中，直接读 MongoDB；不会回源 MySQL 商品目录。
+
+### 故障矩阵（已实测）
+
+| 场景 | 结果 |
+|---|---|
+| 冷缓存 + MongoDB 正常 | 200，写入 `product:doc` 缓存 |
+| MongoDB 停 + 缓存有效 | 200（缓存通过同步与版本校验后可用） |
+| MongoDB 停 + 缓存已清 | 503 / 10601 |
+| MongoDB 恢复 | 200，自动回填缓存 |
+| 未上架商品 | 404 |
+| 不存在的商品 | 503 |
+
+## 10. 应用侧开关
 
 配置前缀 `merchant.product.catalog`，定义在 `application.yml`，`ProductCatalogProperties` 绑定。
 
@@ -412,7 +472,7 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 
 **MongoDB 不开机时**：`MongoClient` 是懒连接，应用照常启动；只有真正发起读写且超过 2s 才会抛 `MongoTimeoutException`。因此日常只开 MySQL/Redis 的开发方式不变。
 
-## 10. 排错
+## 11. 排错
 
 | 现象 | 处理 |
 |---|---|
@@ -424,7 +484,7 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 | 改过成员地址后副本集起不来 | 旧配置留在数据卷里，`down -v` 后重新 `up -d`（会丢文档，仅开发环境可接受） |
 | 只有两个 SECONDARY 没有 PRIMARY | 等 10s 左右选主；仍无主则看 `rs.status().members` 里的 `lastHeartbeatMessage` |
 
-## 11. 截图清单
+## 12. 截图清单
 
 阶段 1：
 
@@ -453,5 +513,13 @@ product catalog mode=MYSQL syncEnabled=true mongodb=gba_dev/product_documents
 14. 直接改库制造漂移：`UPDATE product SET brand='DriftBrand' WHERE id=2500000000000202;` 后跑 `verify` → `CONTENT_MISMATCH`、`detail=brand`。
 15. `backfill --repair-only` 输出：`repaired: 1`、`skipped: 24`、`failed: 0`。
 16. 再跑 `verify` → 回到 `issues: 0`；同时 `db.product_documents.getIndexes()` 里 `uk_merchant_sku_id` 带 `partialFilterExpression`。
+
+阶段 5：
+
+17. 启动日志：`product catalog mode=MONGODB`（把 `application-dev.yml` 的 `mode` 改成 `MONGODB` 后重启）。
+18. `GET /api/v1/stores/M_3C_DEMO/products/2500000000000202` → 200，响应里带 `inStock`；`redis-cli --scan --pattern '*product:doc*'` 能看到缓存键。
+19. 停三个 mongo 容器后再请求同一路径 → 仍 200（缓存通过同步与版本校验）。
+20. 清掉该商户缓存后再请求 → 503，响应体 `{"code":10601,"message":"product catalog unavailable"}`。
+21. 启动 mongo 后请求 → 200 自动恢复；请求未上架商品 `2500000000000201` → 404。
 
 选主演示（停原主、看新主、恢复）在阶段 6 统一做；应用层要证明读写恢复，需按第 2 节把 URI 端口改到新主。
