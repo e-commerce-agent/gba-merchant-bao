@@ -6,8 +6,8 @@ import com.gba.merchantbao.order.entity.OrderRow;
 import com.gba.merchantbao.order.exception.OrderError;
 import com.gba.merchantbao.order.mapper.OrderItemQueryMapper;
 import com.gba.merchantbao.order.mapper.OrderQueryMapper;
-import com.gba.merchantbao.auth.enums.AccountRole;
 import com.gba.merchantbao.auth.security.Actor;
+import com.gba.merchantbao.order.scope.OrderScopeResolver;
 
 import org.springframework.stereotype.Service;
 
@@ -25,29 +25,23 @@ import java.util.List;
 public class OrderQueryService {
     private final OrderQueryMapper orders;
     private final OrderItemQueryMapper items;
+    private final OrderScopeResolver scopes;
 
-    public OrderQueryService(OrderQueryMapper orders, OrderItemQueryMapper items) {
+    public OrderQueryService(OrderQueryMapper orders, OrderItemQueryMapper items, OrderScopeResolver scopes) {
         this.orders = orders;
         this.items = items;
+        this.scopes = scopes;
     }
 
     public Page list(Actor actor, int pageNum, int pageSize) {
         var principal = actor.principal();
         int limit = pageSize;
         int offset = (pageNum - 1) * pageSize;
-        if (principal.role() == AccountRole.CONSUMER) {
-            long total = orders.countByCustomer(principal.merchantId(), principal.accountId());
-            var records = orders.findByCustomer(principal.merchantId(), principal.accountId(), limit, offset)
-                    .stream().map(OrderQueryService::summary).toList();
-            return new Page(records, total, pageNum, pageSize);
-        }
-        if (principal.role() == AccountRole.MERCHANT_STAFF) {
-            long total = orders.countByMerchant(principal.merchantId());
-            var records = orders.findByMerchant(principal.merchantId(), limit, offset)
-                    .stream().map(OrderQueryService::summary).toList();
-            return new Page(records, total, pageNum, pageSize);
-        }
-        throw OrderError.notFound();
+        var scope = scopes.of(principal);
+        long total = scope.count(principal);
+        var records = scope.findPage(principal, limit, offset).stream()
+                .map(OrderQueryService::summary).toList();
+        return new Page(records, total, pageNum, pageSize);
     }
 
     public Detail detail(Actor actor, long orderId) {
@@ -65,14 +59,7 @@ public class OrderQueryService {
             throw OrderError.notFound();
         }
         var principal = actor.principal();
-        OrderRow row;
-        if (principal.role() == AccountRole.CONSUMER) {
-            row = orders.findOwnedByOrderNo(principal.merchantId(), orderNo, principal.accountId());
-        } else if (principal.role() == AccountRole.MERCHANT_STAFF) {
-            row = orders.findByOrderNo(principal.merchantId(), orderNo);
-        } else {
-            row = null;
-        }
+        OrderRow row = scopes.of(principal).findByOrderNo(principal, orderNo);
         if (row == null) throw OrderError.notFound();
         return detail(row, items.findByOrder(row.merchantId(), row.id()));
     }
@@ -94,14 +81,7 @@ public class OrderQueryService {
 
     private OrderRow accessibleOrder(Actor actor, long orderId) {
         var principal = actor.principal();
-        OrderRow row;
-        if (principal.role() == AccountRole.CONSUMER) {
-            row = orders.findOwnedById(principal.merchantId(), orderId, principal.accountId());
-        } else if (principal.role() == AccountRole.MERCHANT_STAFF) {
-            row = orders.findById(principal.merchantId(), orderId);
-        } else {
-            row = null;
-        }
+        OrderRow row = scopes.of(principal).findById(principal, orderId);
         if (row == null) throw OrderError.notFound();
         return row;
     }
