@@ -4,6 +4,7 @@ import com.gba.merchantbao.auth.entity.Tenant;
 import com.gba.merchantbao.auth.security.Actor;
 import com.gba.merchantbao.auth.service.TenantResolver;
 import com.gba.merchantbao.auth.util.AuthInput;
+import com.gba.merchantbao.common.api.ApiId;
 import com.gba.merchantbao.inventory.service.InventoryAvailabilityQueryService;
 import com.gba.merchantbao.product.cache.ProductCatalog;
 import com.gba.merchantbao.product.cache.ProductCacheStore;
@@ -11,12 +12,13 @@ import com.gba.merchantbao.product.config.ProductCatalogProperties;
 import com.gba.merchantbao.product.entity.ProductAttributeRow;
 import com.gba.merchantbao.product.entity.ProductCategoryRow;
 import com.gba.merchantbao.product.entity.ProductRow;
-import com.gba.merchantbao.product.entity.ProductSkuRow;
 import com.gba.merchantbao.product.exception.ProductError;
 import com.gba.merchantbao.product.mapper.ProductAttributeMapper;
 import com.gba.merchantbao.product.mapper.ProductCategoryMapper;
 import com.gba.merchantbao.product.mapper.ProductMapper;
 import com.gba.merchantbao.product.mapper.ProductSkuMapper;
+import com.gba.merchantbao.product.view.AgentProductView;
+import com.gba.merchantbao.product.view.AgentSkuView;
 import com.gba.merchantbao.product.vo.ProductViews.CategoryView;
 import com.gba.merchantbao.product.vo.ProductViews.PageView;
 import com.gba.merchantbao.product.vo.ProductViews.ProductView;
@@ -67,12 +69,6 @@ public class ProductQueryService {
         this.catalogProperties = catalogProperties;
         this.mongoReader = mongoReader;
     }
-
-    /** Resolved merchant facts for the future read-only product Tool; identity comes from the caller's trusted context. */
-    public record ProductFact(long productId, String productCode, String name, String brand, String status,
-                              Map<String, String> attributes, List<SkuFact> skus) { }
-    public record SkuFact(long skuId, String skuCode, String title, String price, String status,
-                          Map<String, String> specAttributes, Map<String, String> compatibilityAttributes) { }
 
     // ---------- public mall (anonymous, store slug resolves the tenant) ----------
 
@@ -171,28 +167,30 @@ public class ProductQueryService {
 
     // ---------- Agent-facing read-only facts (merchant scope resolved by the caller's trusted context) ----------
 
-    public ProductFact findVisibleProduct(long merchantId, long productId) {
+    public AgentProductView findVisibleProduct(long merchantId, long productId) {
         var row = products.find(merchantId, productId);
         if (row == null || !PUBLISHED.equals(row.status())) return null;
         var attrs = attributeMap(attributes.listForProduct(merchantId, productId));
-        List<SkuFact> skuFacts = skus.listForProduct(merchantId, productId, SKU_ACTIVE).stream()
-                .map(sku -> new SkuFact(sku.id(), sku.skuCode(), sku.title(), sku.price().toPlainString(), sku.status(),
+        List<AgentSkuView> skuFacts = skus.listForProduct(merchantId, productId, SKU_ACTIVE).stream()
+                .map(sku -> new AgentSkuView(new ApiId(sku.id()), sku.skuCode(), sku.title(),
+                        sku.price().toPlainString(), sku.status(),
                         parseSpecAttributes(sku.attributesJson()), attrs))
                 .toList();
-        return new ProductFact(row.id(), row.productCode(), row.name(), row.brand(), row.status(), attrs, skuFacts);
+        return new AgentProductView(new ApiId(row.id()), row.productCode(), row.name(), row.brand(),
+                row.status(), attrs, skuFacts);
     }
 
-    public SkuFact findVisibleSku(long merchantId, long skuId) {
+    public AgentSkuView findVisibleSku(long merchantId, long skuId) {
         var row = skus.find(merchantId, skuId);
         if (row == null || !SKU_ACTIVE.equals(row.status())) return null;
         var product = products.find(merchantId, row.productId());
         if (product == null || !PUBLISHED.equals(product.status())) return null;
         var attrs = attributeMap(attributes.listForProduct(merchantId, row.productId()));
-        return new SkuFact(row.id(), row.skuCode(), row.title(), row.price().toPlainString(), row.status(),
-                parseSpecAttributes(row.attributesJson()), attrs);
+        return new AgentSkuView(new ApiId(row.id()), row.skuCode(), row.title(), row.price().toPlainString(),
+                row.status(), parseSpecAttributes(row.attributesJson()), attrs);
     }
 
-    public List<ProductFact> listVisibleProducts(long merchantId, int limit) {
+    public List<AgentProductView> listVisibleProducts(long merchantId, int limit) {
         int bounded = Math.max(1, Math.min(limit, 50));
         return products.page(merchantId, PUBLISHED, null, null, null, bounded).stream()
                 .map(row -> findVisibleProduct(merchantId, row.id()))
