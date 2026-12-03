@@ -49,3 +49,15 @@
 ## 六、与图 2-3 的对应
 
 图 2-3 第③分区为四种设计模式的并列展示。商品模块工厂方法的类图组成为：`ProductVo`（顶部抽象产品）、其下三个具体产品、右侧 `ProductViewFactory` 抽象工厂与三个具体工厂，`ProductQueryService` 指向抽象工厂表示客户端只依赖工厂接口。
+
+## 七、客户端如何选择工厂
+
+`ProductQueryService` 只依赖 `ProductViewFactory` 抽象，三条读取路径各自调用对应的具体工厂：
+
+| 调用入口 | 具体工厂 | 产出的产品 |
+|---|---|---|
+| 商品公开列表与详情（顾客） | `CustomerProductViewFactory` | `PublicProductView` |
+| 商家后台商品列表与详情（员工） | `StaffProductViewFactory` | `ProductView` |
+| Agent 商品事实查询 | `AgentProductViewFactory` | `AgentProductView` |
+
+查询、分页、游标、租户隔离、Redis 缓存与 Mongo 读源切换逻辑均保持不变。切换前后接口返回结构逐字段一致，属于行为等价重构。

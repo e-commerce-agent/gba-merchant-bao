@@ -4,7 +4,6 @@ import com.gba.merchantbao.auth.entity.Tenant;
 import com.gba.merchantbao.auth.security.Actor;
 import com.gba.merchantbao.auth.service.TenantResolver;
 import com.gba.merchantbao.auth.util.AuthInput;
-import com.gba.merchantbao.common.api.ApiId;
 import com.gba.merchantbao.inventory.service.InventoryAvailabilityQueryService;
 import com.gba.merchantbao.product.cache.ProductCatalog;
 import com.gba.merchantbao.product.cache.ProductCacheStore;
@@ -18,7 +17,10 @@ import com.gba.merchantbao.product.mapper.ProductCategoryMapper;
 import com.gba.merchantbao.product.mapper.ProductMapper;
 import com.gba.merchantbao.product.mapper.ProductSkuMapper;
 import com.gba.merchantbao.product.view.AgentProductView;
+import com.gba.merchantbao.product.view.AgentProductViewFactory;
 import com.gba.merchantbao.product.view.AgentSkuView;
+import com.gba.merchantbao.product.view.CustomerProductViewFactory;
+import com.gba.merchantbao.product.view.StaffProductViewFactory;
 import com.gba.merchantbao.product.vo.ProductViews.CategoryView;
 import com.gba.merchantbao.product.vo.ProductViews.PageView;
 import com.gba.merchantbao.product.vo.ProductViews.ProductView;
@@ -54,11 +56,16 @@ public class ProductQueryService {
     private final InventoryAvailabilityQueryService availability;
     private final ProductCatalogProperties catalogProperties;
     private final ProductCatalogMongoReader mongoReader;
+    private final StaffProductViewFactory staffViews;
+    private final CustomerProductViewFactory customerViews;
+    private final AgentProductViewFactory agentViews;
 
     public ProductQueryService(ProductMapper products, ProductSkuMapper skus, ProductAttributeMapper attributes,
                                ProductCategoryMapper categories, TenantResolver tenants,
                                ObjectProvider<ProductCacheStore> cache, InventoryAvailabilityQueryService availability,
-                               ProductCatalogProperties catalogProperties, ProductCatalogMongoReader mongoReader) {
+                               ProductCatalogProperties catalogProperties, ProductCatalogMongoReader mongoReader,
+                               StaffProductViewFactory staffViews, CustomerProductViewFactory customerViews,
+                               AgentProductViewFactory agentViews) {
         this.products = products;
         this.skus = skus;
         this.attributes = attributes;
@@ -68,6 +75,9 @@ public class ProductQueryService {
         this.availability = availability;
         this.catalogProperties = catalogProperties;
         this.mongoReader = mongoReader;
+        this.staffViews = staffViews;
+        this.customerViews = customerViews;
+        this.agentViews = agentViews;
     }
 
     // ---------- public mall (anonymous, store slug resolves the tenant) ----------
@@ -135,7 +145,7 @@ public class ProductQueryService {
         var rows = products.page(scope.merchantId(), staffOnly ? null : PUBLISHED, categoryId, before, beforeId, size + 1);
         boolean hasMore = rows.size() > size;
         if (hasMore) rows = rows.subList(0, size);
-        var items = rows.stream().map(ProductView::from).toList();
+        var items = rows.stream().map(staffViews::create).toList();
         String nextCursor = hasMore ? ProductCursor.encodeStaff(rows.getLast().updatedAt(), rows.getLast().id()) : null;
         return new PageView<>(items, nextCursor, hasMore);
     }
@@ -144,7 +154,7 @@ public class ProductQueryService {
         var scope = requireActor(actor);
         var row = products.find(scope.merchantId(), productId);
         if (row == null || (!scope.staff() && !PUBLISHED.equals(row.status()))) throw ProductError.missing();
-        return ProductView.from(row);
+        return staffViews.create(row);
     }
 
     public SkuView staffOrConsumerSku(Actor actor, long skuId) {
@@ -171,13 +181,10 @@ public class ProductQueryService {
         var row = products.find(merchantId, productId);
         if (row == null || !PUBLISHED.equals(row.status())) return null;
         var attrs = attributeMap(attributes.listForProduct(merchantId, productId));
-        List<AgentSkuView> skuFacts = skus.listForProduct(merchantId, productId, SKU_ACTIVE).stream()
-                .map(sku -> new AgentSkuView(new ApiId(sku.id()), sku.skuCode(), sku.title(),
-                        sku.price().toPlainString(), sku.status(),
-                        parseSpecAttributes(sku.attributesJson()), attrs))
-                .toList();
-        return new AgentProductView(new ApiId(row.id()), row.productCode(), row.name(), row.brand(),
-                row.status(), attrs, skuFacts);
+        var skuRows = skus.listForProduct(merchantId, productId, SKU_ACTIVE);
+        Map<Long, Map<String, String>> specAttributes = new LinkedHashMap<>();
+        for (var sku : skuRows) specAttributes.put(sku.id(), parseSpecAttributes(sku.attributesJson()));
+        return agentViews.create(new AgentProductViewFactory.Source(row, attrs, skuRows, specAttributes));
     }
 
     public AgentSkuView findVisibleSku(long merchantId, long skuId) {
@@ -186,8 +193,7 @@ public class ProductQueryService {
         var product = products.find(merchantId, row.productId());
         if (product == null || !PUBLISHED.equals(product.status())) return null;
         var attrs = attributeMap(attributes.listForProduct(merchantId, row.productId()));
-        return new AgentSkuView(new ApiId(row.id()), row.skuCode(), row.title(), row.price().toPlainString(),
-                row.status(), parseSpecAttributes(row.attributesJson()), attrs);
+        return AgentSkuView.from(row, parseSpecAttributes(row.attributesJson()), attrs);
     }
 
     public List<AgentProductView> listVisibleProducts(long merchantId, int limit) {
@@ -236,7 +242,9 @@ public class ProductQueryService {
         var ids = catalog.stream().flatMap(product -> product.skus().stream())
                 .map(sku -> sku.skuId().value()).toList();
         var stock = availability.inStock(merchantId, ids);
-        return catalog.stream().map(product -> product.withAvailability(stock)).toList();
+        return catalog.stream()
+                .map(product -> customerViews.create(new CustomerProductViewFactory.Source(product, stock)))
+                .toList();
     }
 
     public static Map<String, String> attributeMap(List<ProductAttributeRow> rows) {

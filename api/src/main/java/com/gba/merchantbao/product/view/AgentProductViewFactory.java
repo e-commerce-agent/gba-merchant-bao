@@ -18,9 +18,8 @@ public class AgentProductViewFactory
     @Override
     public AgentProductView create(Source source) {
         List<AgentSkuView> skus = source.skus().stream()
-                .map(sku -> new AgentSkuView(new ApiId(sku.id()), sku.skuCode(), sku.title(),
-                        sku.price().toPlainString(), sku.status(),
-                        source.specAttributes().getOrDefault(sku.id(), Map.of()), source.attributes()))
+                .map(sku -> AgentSkuView.from(sku, source.specAttributes().getOrDefault(sku.id(), Map.of()),
+                        source.attributes()))
                 .toList();
         return new AgentProductView(new ApiId(source.row().id()), source.row().productCode(),
                 source.row().name(), source.row().brand(), source.row().status(),
