@@ -5,6 +5,7 @@ import com.gba.merchantbao.product.entity.ProductAttributeRow;
 import com.gba.merchantbao.product.entity.ProductCategoryRow;
 import com.gba.merchantbao.product.entity.ProductRow;
 import com.gba.merchantbao.product.entity.ProductSkuRow;
+import com.gba.merchantbao.product.view.ProductVo;
 import com.fasterxml.jackson.annotation.JsonProperty;
 import io.swagger.v3.oas.annotations.media.Schema;
 
@@ -33,7 +34,7 @@ public final class ProductViews {
     /** Staff management view; carries the internal status and audit columns. */
     public record ProductView(ApiId productId, ApiId merchantId, ApiId categoryId, String productCode,
                               String name, String brand, String description, String status,
-                              Instant createdAt, Instant updatedAt) {
+                              Instant createdAt, Instant updatedAt) implements ProductVo {
         public static ProductView from(ProductRow row) {
             return new ProductView(new ApiId(row.id()), new ApiId(row.merchantId()),
                     row.categoryId() == null ? null : new ApiId(row.categoryId()), row.productCode(), row.name(),
@@ -44,7 +45,7 @@ public final class ProductViews {
     /** Public mall view: no merchantId, no description-less management noise. */
     public record PublicProductView(ApiId productId, String productCode, String name, String brand,
                                     String description, @JsonProperty("attributes") Map<String, String> attributes,
-                                    List<PublicSkuView> skus) {
+                                    List<PublicSkuView> skus) implements ProductVo {
         public static PublicProductView from(ProductRow row, Map<String, String> attributes, List<PublicSkuView> skus) {
             return new PublicProductView(new ApiId(row.id()), row.productCode(), row.name(), row.brand(),
                     row.description(), attributes, skus);
