@@ -1,0 +1,90 @@
+name: gba-mongodb
+
+x-logging: &service-logging
+  driver: json-file
+  options:
+    max-size: "20m"
+    max-file: "5"
+
+x-mongod: &mongod
+  image: mongo:7.0
+  restart: unless-stopped
+  # 本机演示用资源上限；三节点共占 1.5GB 缓存
+  logging: *service-logging
+  networks:
+    - mongo-rs
+
+services:
+  mongo1:
+    <<: *mongod
+    container_name: gba-mongo1
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27017", "--wiredTigerCacheSizeGB", "0.5"]
+    ports:
+      - "127.0.0.1:27017:27017"
+    volumes:
+      - mongo1_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--port", "27017", "--eval", "db.adminCommand({ ping: 1 }).ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  mongo2:
+    <<: *mongod
+    container_name: gba-mongo2
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27018", "--wiredTigerCacheSizeGB", "0.5"]
+    ports:
+      - "127.0.0.1:27018:27018"
+    volumes:
+      - mongo2_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--port", "27018", "--eval", "db.adminCommand({ ping: 1 }).ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  mongo3:
+    <<: *mongod
+    container_name: gba-mongo3
+    command: ["mongod", "--replSet", "rs0", "--bind_ip_all", "--port", "27019", "--wiredTigerCacheSizeGB", "0.5"]
+    ports:
+      - "127.0.0.1:27019:27019"
+    volumes:
+      - mongo3_data:/data/db
+    healthcheck:
+      test: ["CMD", "mongosh", "--quiet", "--port", "27019", "--eval", "db.adminCommand({ ping: 1 }).ok"]
+      interval: 5s
+      timeout: 5s
+      retries: 20
+      start_period: 10s
+
+  mongo-init:
+    image: mongo:7.0
+    container_name: gba-mongo-init
+    depends_on:
+      mongo1:
+        condition: service_healthy
+      mongo2:
+        condition: service_healthy
+      mongo3:
+        condition: service_healthy
+    entrypoint: ["bash", "/scripts/init-replica-set.sh"]
+    environment:
+      MONGO_RS_NAME: rs0
+      MONGO_RS_MEMBERS: mongo1:27017,mongo2:27018,mongo3:27019
+    volumes:
+      - ./docker/mongodb/init-replica-set.sh:/scripts/init-replica-set.sh:ro
+    networks:
+      - mongo-rs
+    restart: "no"
+    logging: *service-logging
+
+volumes:
+  mongo1_data:
+  mongo2_data:
+  mongo3_data:
+
+networks:
+  mongo-rs:

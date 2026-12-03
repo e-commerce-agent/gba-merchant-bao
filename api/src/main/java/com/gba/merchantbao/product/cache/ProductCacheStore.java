@@ -21,6 +21,8 @@ public class ProductCacheStore {
     public static final String KIND_PRODUCT = "product";
     public static final String KIND_SKU = "sku";
     public static final String KIND_PAGE = "page";
+    public static final String KIND_PRODUCT_DOCUMENT = "product:doc";
+    public static final String KIND_SKU_DOCUMENT = "sku:doc";
 
     public static final Duration VERSION_TTL = Duration.ofHours(24);
     public static final Duration ENTRY_TTL = Duration.ofMinutes(15);
@@ -97,6 +99,27 @@ public class ProductCacheStore {
         putEntry(merchantId, KIND_SKU, Long.toString(skuId), view);
     }
 
+    public record CatalogEntry<T>(String source, long sourceRevision, T payload) { }
+
+    public record SkuCatalogEntry(String source, long sourceRevision, long productId, Sku payload) { }
+
+    public CatalogEntry<Product> readDocumentProduct(long merchantId, long productId) {
+        return readTyped(merchantId, KIND_PRODUCT_DOCUMENT, Long.toString(productId),
+                mapper.getTypeFactory().constructParametricType(CatalogEntry.class, Product.class));
+    }
+
+    public void putDocumentProduct(long merchantId, long productId, CatalogEntry<Product> entry) {
+        putEntry(merchantId, KIND_PRODUCT_DOCUMENT, Long.toString(productId), entry);
+    }
+
+    public SkuCatalogEntry readDocumentSku(long merchantId, long skuId) {
+        return readTyped(merchantId, KIND_SKU_DOCUMENT, Long.toString(skuId), mapper.constructType(SkuCatalogEntry.class));
+    }
+
+    public void putDocumentSku(long merchantId, long skuId, SkuCatalogEntry entry) {
+        putEntry(merchantId, KIND_SKU_DOCUMENT, Long.toString(skuId), entry);
+    }
+
     public PageEntry readPage(long merchantId, Long categoryId, int size) {
         return readEntry(merchantId, KIND_PAGE, pageKey(categoryId, size), PageEntry.class);
     }
@@ -107,12 +130,11 @@ public class ProductCacheStore {
 
     /** Generic entry read; returns null on miss, Redis outage or deserialization mismatch (never throws). */
     public <T> T readEntry(long merchantId, String kind, String id, Class<T> type) {
-        var typeRef = mapper.constructType(type);
-        return readEntry(merchantId, kind, id, type, typeRef);
+        return readTyped(merchantId, kind, id, mapper.constructType(type));
     }
 
-    private <T> T readEntry(long merchantId, String kind, String id, Class<T> type,
-                            com.fasterxml.jackson.databind.JavaType javaType) {
+    public <T> T readTyped(long merchantId, String kind, String id,
+                           com.fasterxml.jackson.databind.JavaType javaType) {
         if (!enabled) return null;
         long ver = version(merchantId);
         if (ver < 0) return null;

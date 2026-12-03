@@ -14,6 +14,7 @@ import com.gba.merchantbao.product.mapper.ProductCategoryMapper;
 import com.gba.merchantbao.product.mapper.ProductMapper;
 import com.gba.merchantbao.product.mapper.ProductSkuMapper;
 import com.gba.merchantbao.product.service.ProductQueryService.Scope;
+import com.gba.merchantbao.product.sync.ProductCatalogRevisionWriter;
 import org.springframework.beans.factory.ObjectProvider;
 import org.springframework.stereotype.Service;
 import org.springframework.transaction.annotation.Transactional;
@@ -42,10 +43,12 @@ public class ProductCommandService {
     private final IdGenerator ids;
     private final Clock clock;
     private final ObjectProvider<ProductCacheStore> cache;
+    private final ProductCatalogRevisionWriter catalogRevisions;
 
     public ProductCommandService(ProductMapper products, ProductSkuMapper skus, ProductAttributeMapper attributes,
                                  ProductCategoryMapper categories, IdGenerator ids, Clock clock,
-                                 ObjectProvider<ProductCacheStore> cache) {
+                                 ObjectProvider<ProductCacheStore> cache,
+                                 ProductCatalogRevisionWriter catalogRevisions) {
         this.products = products;
         this.skus = skus;
         this.attributes = attributes;
@@ -53,6 +56,7 @@ public class ProductCommandService {
         this.ids = ids;
         this.clock = clock;
         this.cache = cache;
+        this.catalogRevisions = catalogRevisions;
     }
 
     /** Every successful catalog write invalidates the merchant's cached public views in O(1). */
@@ -80,6 +84,7 @@ public class ProductCommandService {
         return row;
     }
 
+    @Transactional
     public ProductCategoryRow updateCategory(Actor actor, long categoryId, ProductRequests.CategoryUpdate body) {
         long merchantId = staff(actor).merchantId();
         var existing = categories.find(merchantId, categoryId);
@@ -97,11 +102,13 @@ public class ProductCommandService {
         if (categories.update(categoryId, merchantId, existing.parentId(), name, sortNo, status, now()) != 1)
             throw ProductError.missing();
         invalidate(merchantId);
+        catalogRevisions.advanceAllInCategory(merchantId, categoryId);
         return categories.find(merchantId, categoryId);
     }
 
     // ---------- products ----------
 
+    @Transactional
     public ProductRow createProduct(Actor actor, ProductRequests.ProductCreate body) {
         long merchantId = staff(actor).merchantId();
         if (body.categoryId() != null && categories.find(merchantId, body.categoryId()) == null)
@@ -112,9 +119,11 @@ public class ProductCommandService {
                 body.brand(), body.description(), DRAFT, now, now);
         if (products.insert(row) != 1) throw ProductError.conflict();
         invalidate(merchantId);
+        catalogRevisions.advance(merchantId, row.id());
         return row;
     }
 
+    @Transactional
     public ProductRow updateProduct(Actor actor, long productId, ProductRequests.ProductUpdate body) {
         long merchantId = staff(actor).merchantId();
         var existing = requireProduct(merchantId, productId);
@@ -128,17 +137,21 @@ public class ProductCommandService {
         if (products.updateBasics(productId, merchantId, categoryId, name, brand, description, now()) != 1)
             throw ProductError.missing();
         invalidate(merchantId);
+        catalogRevisions.advance(merchantId, productId);
         return products.find(merchantId, productId);
     }
 
+    @Transactional
     public ProductRow publish(Actor actor, long productId) {
         return transition(actor, productId, DRAFT, ProductQueryService.PUBLISHED);
     }
 
+    @Transactional
     public ProductRow unpublish(Actor actor, long productId) {
         return transition(actor, productId, ProductQueryService.PUBLISHED, UNPUBLISHED);
     }
 
+    @Transactional
     public ProductRow discontinue(Actor actor, long productId) {
         long merchantId = staff(actor).merchantId();
         var existing = requireProduct(merchantId, productId);
@@ -149,6 +162,7 @@ public class ProductCommandService {
                 sku -> skus.update(sku.id(), merchantId, sku.title(), sku.price(), sku.attributesJson(),
                         SKU_DISCONTINUED, now()));
         invalidate(merchantId);
+        catalogRevisions.advance(merchantId, productId);
         return products.find(merchantId, productId);
     }
 
@@ -157,6 +171,7 @@ public class ProductCommandService {
         requireProduct(merchantId, productId);
         if (products.updateStatus(productId, merchantId, expected, target, now()) != 1) throw ProductError.conflict();
         invalidate(merchantId);
+        catalogRevisions.advance(merchantId, productId);
         return products.find(merchantId, productId);
     }
 
@@ -175,11 +190,13 @@ public class ProductCommandService {
             if (attributes.insert(record) != 1) throw ProductError.conflict();
         }
         invalidate(merchantId);
+        catalogRevisions.advance(merchantId, productId);
         return attributes.listForProduct(merchantId, productId);
     }
 
     // ---------- SKUs ----------
 
+    @Transactional
     public ProductSkuRow createSku(Actor actor, long productId, ProductRequests.SkuCreate body) {
         long merchantId = staff(actor).merchantId();
         var product = requireProduct(merchantId, productId);
@@ -190,9 +207,11 @@ public class ProductCommandService {
                 body.price(), writeSpecAttributes(body.attributes()), body.status(), now, now);
         if (skus.insert(row) != 1) throw ProductError.conflict();
         invalidate(merchantId);
+        catalogRevisions.advance(merchantId, productId);
         return row;
     }
 
+    @Transactional
     public ProductSkuRow updateSku(Actor actor, long skuId, ProductRequests.SkuUpdate body) {
         long merchantId = staff(actor).merchantId();
         var existing = skus.find(merchantId, skuId);
@@ -205,6 +224,7 @@ public class ProductCommandService {
         String status = body.status() != null ? body.status() : existing.status();
         if (skus.update(skuId, merchantId, title, price, json, status, now()) != 1) throw ProductError.missing();
         invalidate(merchantId);
+        catalogRevisions.advance(merchantId, existing.productId());
         return skus.find(merchantId, skuId);
     }
 
